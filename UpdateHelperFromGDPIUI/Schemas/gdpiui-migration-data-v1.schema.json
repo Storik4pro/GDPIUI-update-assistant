@@ -1,0 +1,103 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cdpiui.dev/schemas/gdpiui-migration-data-v1.schema.json",
+  "title": "GoodbyeDPI-UI migration data v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["SchemaId", "SchemaVersion", "MigrationId", "PackageKind", "CreatedUtc", "Source", "PresetCollection", "Selection", "Presets", "Settings", "Resources", "Diagnostics"],
+  "properties": {
+    "SchemaId": { "const": "gdpiui-migration-data" },
+    "SchemaVersion": { "const": 1 },
+    "MigrationId": { "type": "string", "format": "uuid" },
+    "PackageKind": { "enum": ["migration", "recovery"] },
+    "CreatedUtc": { "type": "string", "format": "date-time" },
+    "Source": { "$ref": "#/$defs/source" },
+    "PresetCollection": { "$ref": "#/$defs/presetCollection" },
+    "Selection": { "$ref": "#/$defs/selection" },
+    "Presets": { "type": "array", "items": { "$ref": "#/$defs/preset" } },
+    "Settings": { "type": "array", "items": { "$ref": "#/$defs/setting" } },
+    "Resources": { "type": "array", "items": { "$ref": "#/$defs/resource" } },
+    "Diagnostics": { "type": "array", "items": { "$ref": "#/$defs/diagnostic" } }
+  },
+  "$defs": {
+    "path": { "type": "string", "minLength": 1, "pattern": "^(?![A-Za-z]:)(?!/)(?!.*(?:^|/)\\.\\.(?:/|$)).+$" },
+    "id": { "type": "string", "pattern": "^[a-z]+-[0-9a-f]{24}$" },
+    "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "source": {
+      "type": "object", "additionalProperties": false,
+      "required": ["Product", "FolderName"],
+      "properties": { "Product": { "const": "GoodbyeDPI-UI" }, "FolderName": { "type": "string" } }
+    },
+    "presetCollection": {
+      "type": "object", "additionalProperties": false,
+      "required": ["Id", "NameRu", "NameEn"],
+      "properties": {
+        "Id": { "const": "migrated-from-goodbyedpi-ui" },
+        "NameRu": { "const": "Перенесенные из GoodbyeDPI-UI" },
+        "NameEn": { "const": "Migrated from GoodbyeDPI-UI" }
+      }
+    },
+    "selection": {
+      "type": "object", "additionalProperties": false,
+      "required": ["IncludePresets", "IncludeApplicationSettings", "IncludeSiteLists"],
+      "properties": {
+        "IncludePresets": { "type": "boolean" },
+        "IncludeApplicationSettings": { "type": "boolean" },
+        "IncludeSiteLists": { "type": "boolean" }
+      }
+    },
+    "preset": {
+      "type": "object", "additionalProperties": false,
+      "required": ["Id", "CollectionId", "Component", "Name", "SourceRelativePath", "PayloadPath", "SourceSha256", "SourceFormat", "ParameterMode", "IsUserPreset", "RequiresReview", "Resources"],
+      "properties": {
+        "Id": { "$ref": "#/$defs/id" }, "CollectionId": { "const": "migrated-from-goodbyedpi-ui" },
+        "Component": { "type": "string", "minLength": 1 }, "Name": { "type": "string", "minLength": 1 },
+        "SourceRelativePath": { "$ref": "#/$defs/path" }, "PayloadPath": { "$ref": "#/$defs/path" },
+        "SourceSha256": { "$ref": "#/$defs/sha256" }, "SourceFormat": { "const": "goodbyedpi-ui-json" },
+        "ParameterMode": { "enum": ["custom-parameters", "structured-json"] },
+        "CustomParameters": { "type": ["string", "null"] }, "IsUserPreset": { "type": "boolean" },
+        "RequiresReview": { "type": "boolean" },
+        "Resources": { "type": "array", "items": { "$ref": "#/$defs/presetResource" } }
+      }
+    },
+    "presetResource": {
+      "type": "object", "additionalProperties": false,
+      "required": ["OriginalReference", "Kind", "IsResolved"],
+      "properties": {
+        "OriginalReference": { "type": "string", "minLength": 1 }, "Kind": { "enum": ["site-list", "binary"] },
+        "IsResolved": { "type": "boolean" }, "ResourceId": { "type": ["string", "null"] },
+        "ResolvedRelativePath": { "type": ["string", "null"] }, "DiagnosticCode": { "type": ["string", "null"] }
+      }
+    },
+    "resource": {
+      "type": "object", "additionalProperties": false,
+      "required": ["Id", "Kind", "Component", "SourceRelativePath", "PayloadPath", "Sha256", "Size", "IsPresetDependency", "ReferencedByPresetIds"],
+      "properties": {
+        "Id": { "$ref": "#/$defs/id" }, "Kind": { "enum": ["site-list", "binary"] },
+        "Component": { "type": "string", "minLength": 1 }, "SourceRelativePath": { "$ref": "#/$defs/path" },
+        "PayloadPath": { "$ref": "#/$defs/path" }, "Sha256": { "$ref": "#/$defs/sha256" },
+        "Size": { "type": "integer", "minimum": 0 }, "IsPresetDependency": { "type": "boolean" },
+        "ReferencedByPresetIds": { "type": "array", "uniqueItems": true, "items": { "$ref": "#/$defs/id" } }
+      }
+    },
+    "setting": {
+      "type": "object", "additionalProperties": false,
+      "required": ["Id", "SourceRelativePath", "PayloadPath", "SourceFormat", "Ordinal", "Key", "ValueType", "ImportPolicy"],
+      "properties": {
+        "Id": { "$ref": "#/$defs/id" }, "SourceRelativePath": { "$ref": "#/$defs/path" }, "PayloadPath": { "$ref": "#/$defs/path" },
+        "SourceFormat": { "enum": ["ini", "json"] }, "Ordinal": { "type": "integer", "minimum": 0 },
+        "Section": { "type": ["string", "null"] }, "Key": { "type": "string" }, "JsonPath": { "type": ["string", "null"] },
+        "Value": { "type": ["string", "null"] }, "ValueType": { "enum": ["string", "boolean", "number", "null"] },
+        "SemanticKey": { "type": ["string", "null"] }, "ImportPolicy": { "enum": ["preserve", "candidate"] }
+      }
+    },
+    "diagnostic": {
+      "type": "object", "additionalProperties": false,
+      "required": ["Severity", "Code", "Message"],
+      "properties": {
+        "Severity": { "enum": ["Information", "Warning", "Error"] }, "Code": { "type": "string", "minLength": 1 },
+        "Message": { "type": "string" }, "RelatedPath": { "type": ["string", "null"] }
+      }
+    }
+  }
+}
