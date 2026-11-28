@@ -1,0 +1,15 @@
+﻿################################################################################
+# This .gitignore file was automatically created by Microsoft(R) Visual Studio.
+################################################################################
+
+/.vs
+/GDPIUI.WizardShared/.vs
+/GDPIUI.WizardShared/bin
+/GDPIUI.WizardShared/obj/Debug
+/GDPIUI.WizardShared/obj/Release
+/RollbackHelperFromCDPIUI/.vs
+/RollbackHelperFromCDPIUI/bin
+/RollbackHelperFromCDPIUI/obj
+/UpdateHelperFromGDPIUI/.vs
+/UpdateHelperFromGDPIUI/bin
+/UpdateHelperFromGDPIUI/obj
