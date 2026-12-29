@@ -1,9 +1,12 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
 using System.IO;
-using System.Linq;
-using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Security.Cryptography.Pkcs;
 using System.Security.Cryptography.X509Certificates;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -11,38 +14,25 @@ namespace UpdateHelperFromGDPIUI.Services
 {
     internal static class PortableCatalogVerifier
     {
-        private const uint WinTrustUiNone = 2;
-        private const uint WinTrustChoiceCatalog = 2;
-        private const uint WinTrustCacheOnlyUrlRetrieval = 0x00001000;
-        private static readonly Guid GenericVerifyV2 = new Guid(
-            "00AAC56B-CD44-11D0-8CC2-00C04FC295EE");
-        private static readonly HashSet<string> TrustedCertificateThumbprints =
-            new HashSet<string>(StringComparer.OrdinalIgnoreCase)
-            {
-                "03AB9EBCE1C2A66BE3974FD17AB90E0ECCDB2909"
-            };
+        private const string CatalogFileName = "catalog.cat";
+        private const string CatalogContentType = "1.3.6.1.4.1.311.10.1";
+        private const string Sha256Oid = "2.16.840.1.101.3.4.2.1";
+
+        private const string TrustedCertificateSha256 =
+            "F31C6790749D50CCD05031A0CCFAF89BF50706ACF704034BE34161A27B669358";
 
         public static async Task VerifyAsync(
             string directory,
             CancellationToken cancellationToken)
         {
-            string catalogPath = Path.Combine(directory, "catalog.cat");
+            directory = Path.GetFullPath(directory);
+            string catalogPath = Path.Combine(directory, CatalogFileName);
             if (!File.Exists(catalogPath)
                 || !File.Exists(Path.Combine(directory, "CDPIUI.exe"))
                 || !File.Exists(Path.Combine(directory, "CDPIUI_TrayIcon.exe")))
             {
                 throw new InvalidDataException(
                     "The portable CDPIUI package is incomplete.");
-            }
-
-            using (X509Certificate2 certificate = new X509Certificate2(
-                X509Certificate.CreateFromSignedFile(catalogPath)))
-            {
-                if (!TrustedCertificateThumbprints.Contains(certificate.Thumbprint))
-                {
-                    throw new InvalidDataException(
-                        "The portable catalog certificate is not trusted by GDPIUI-Updater.");
-                }
             }
 
             cancellationToken.ThrowIfCancellationRequested();
@@ -57,236 +47,211 @@ namespace UpdateHelperFromGDPIUI.Services
             string directory,
             CancellationToken cancellationToken)
         {
-            IntPtr catalogAdmin;
-            if (!CryptCATAdminAcquireContext2(
-                out catalogAdmin,
-                IntPtr.Zero,
-                "SHA256",
-                IntPtr.Zero,
-                0))
-            {
-                throw CreateNativeFailure(
-                    "The Windows catalog verification context could not be created.");
-            }
+            int memberCount = CountPackageMembers(directory, catalogPath, cancellationToken);
 
-            try
+            // Keep the verified catalog open for reading until the file-hash
+            // verification finishes so it cannot be replaced in between.
+            using (FileStream catalog = new FileStream(
+                catalogPath, FileMode.Open, FileAccess.Read, FileShare.Read))
             {
-                List<string> files = Directory.EnumerateFiles(
-                    directory,
-                    "*",
-                    SearchOption.AllDirectories)
-                    .Where(path => !string.Equals(
-                        Path.GetFullPath(path),
-                        Path.GetFullPath(catalogPath),
-                        StringComparison.OrdinalIgnoreCase))
-                    .OrderBy(path => path, StringComparer.OrdinalIgnoreCase)
-                    .ToList();
-                if (files.Count == 0)
-                {
-                    throw new InvalidDataException(
-                        "The portable CDPIUI package contains no catalog members.");
-                }
-
-                foreach (string file in files)
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    if ((File.GetAttributes(file) & FileAttributes.ReparsePoint) != 0)
-                    {
-                        throw new InvalidDataException(
-                            "A reparse point cannot be verified as a catalog member: " + file);
-                    }
-                    VerifyCatalogMember(catalogAdmin, catalogPath, file);
-                }
-            }
-            finally
-            {
-                CryptCATAdminReleaseContext(catalogAdmin, 0);
+                VerifyCatalogSignature(catalog);
+                cancellationToken.ThrowIfCancellationRequested();
+                VerifyFileHashes(directory, memberCount, cancellationToken);
             }
         }
 
-        private static void VerifyCatalogMember(
-            IntPtr catalogAdmin,
+        private static int CountPackageMembers(
+            string directory,
             string catalogPath,
-            string memberPath)
+            CancellationToken cancellationToken)
         {
-            using (FileStream memberStream = new FileStream(
-                memberPath,
-                FileMode.Open,
-                FileAccess.Read,
-                FileShare.Read))
+            int count = 0;
+            Stack<string> directories = new Stack<string>();
+            directories.Push(directory);
+            while (directories.Count > 0)
             {
-                uint hashLength = 0;
-                if (!CryptCATAdminCalcHashFromFileHandle2(
-                    catalogAdmin,
-                    memberStream.SafeFileHandle.DangerousGetHandle(),
-                    ref hashLength,
-                    null,
-                    0)
-                    || hashLength == 0
-                    || hashLength > 1024)
+                cancellationToken.ThrowIfCancellationRequested();
+                string current = directories.Pop();
+                if ((File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0)
                 {
-                    throw CreateNativeFailure(
-                        "The catalog hash could not be calculated for " + memberPath + ".");
+                    throw new InvalidDataException(
+                        "A reparse point cannot be verified as a catalog member: " + current);
                 }
 
-                byte[] hash = new byte[hashLength];
-                if (!CryptCATAdminCalcHashFromFileHandle2(
-                    catalogAdmin,
-                    memberStream.SafeFileHandle.DangerousGetHandle(),
-                    ref hashLength,
-                    hash,
-                    0))
+                foreach (string path in Directory.EnumerateFileSystemEntries(current))
                 {
-                    throw CreateNativeFailure(
-                        "The catalog hash could not be calculated for " + memberPath + ".");
-                }
-
-                string memberTag = string.Concat(
-                    hash.Take((int)hashLength)
-                        .Select(value => value.ToString("X2")));
-                IntPtr catalogPathPointer = IntPtr.Zero;
-                IntPtr memberTagPointer = IntPtr.Zero;
-                IntPtr memberPathPointer = IntPtr.Zero;
-                IntPtr catalogInfoPointer = IntPtr.Zero;
-                GCHandle hashHandle = default(GCHandle);
-                try
-                {
-                    catalogPathPointer = Marshal.StringToCoTaskMemUni(catalogPath);
-                    memberTagPointer = Marshal.StringToCoTaskMemUni(memberTag);
-                    memberPathPointer = Marshal.StringToCoTaskMemUni(memberPath);
-                    hashHandle = GCHandle.Alloc(hash, GCHandleType.Pinned);
-
-                    WINTRUST_CATALOG_INFO catalogInfo = new WINTRUST_CATALOG_INFO
-                    {
-                        StructSize = (uint)Marshal.SizeOf(typeof(WINTRUST_CATALOG_INFO)),
-                        CatalogFilePath = catalogPathPointer,
-                        MemberTag = memberTagPointer,
-                        MemberFilePath = memberPathPointer,
-                        MemberFileHandle = memberStream.SafeFileHandle.DangerousGetHandle(),
-                        CalculatedFileHash = hashHandle.AddrOfPinnedObject(),
-                        CalculatedFileHashSize = hashLength,
-                        CatalogAdmin = catalogAdmin
-                    };
-                    catalogInfoPointer = Marshal.AllocCoTaskMem(
-                        Marshal.SizeOf(typeof(WINTRUST_CATALOG_INFO)));
-                    Marshal.StructureToPtr(catalogInfo, catalogInfoPointer, false);
-
-                    WINTRUST_DATA trustData = new WINTRUST_DATA
-                    {
-                        StructSize = (uint)Marshal.SizeOf(typeof(WINTRUST_DATA)),
-                        UiChoice = WinTrustUiNone,
-                        RevocationChecks = 0,
-                        UnionChoice = WinTrustChoiceCatalog,
-                        CatalogInfo = catalogInfoPointer,
-                        StateAction = 0,
-                        ProviderFlags = WinTrustCacheOnlyUrlRetrieval,
-                        UiContext = 0
-                    };
-                    Guid policy = GenericVerifyV2;
-                    int status = WinVerifyTrust(
-                        new IntPtr(-1),
-                        ref policy,
-                        ref trustData);
-                    if (status != 0)
+                    cancellationToken.ThrowIfCancellationRequested();
+                    FileAttributes attributes = File.GetAttributes(path);
+                    if ((attributes & FileAttributes.ReparsePoint) != 0)
                     {
                         throw new InvalidDataException(
-                            "The portable catalog does not contain a valid entry for "
-                            + memberPath + ". WinTrust status: 0x"
-                            + status.ToString("X8") + ".");
+                            "A reparse point cannot be verified as a catalog member: " + path);
+                    }
+
+                    if ((attributes & FileAttributes.Directory) != 0)
+                    {
+                        directories.Push(path);
+                    }
+                    else if (!string.Equals(path, catalogPath, StringComparison.OrdinalIgnoreCase))
+                    {
+                        // Test-FileCatalog skips catalog.cat by name. Do not
+                        // let a second catalog with that name evade the check.
+                        if (string.Equals(Path.GetFileName(path), CatalogFileName,
+                            StringComparison.OrdinalIgnoreCase))
+                        {
+                            throw new InvalidDataException(
+                                "Unexpected nested portable catalog: " + path);
+                        }
+
+                        count++;
+                    }
+                }
+            }
+
+            if (count == 0)
+            {
+                throw new InvalidDataException(
+                    "The portable CDPIUI package contains no catalog members.");
+            }
+
+            return count;
+        }
+
+        private static void VerifyCatalogSignature(FileStream catalog)
+        {
+            if (catalog.Length <= 0 || catalog.Length > 64L * 1024L * 1024L)
+            {
+                throw new InvalidDataException("The portable catalog size is invalid.");
+            }
+
+            using (BinaryReader reader = new BinaryReader(catalog, Encoding.UTF8, true))
+            {
+                SignedCms cms = new SignedCms();
+                cms.Decode(reader.ReadBytes((int)catalog.Length));
+                if (cms.ContentInfo.ContentType.Value != CatalogContentType
+                    || cms.SignerInfos.Count != 1)
+                {
+                    throw new InvalidDataException(
+                        "The portable catalog signature format is invalid.");
+                }
+
+                SignerInfo signer = cms.SignerInfos[0];
+                using (X509Certificate2 certificate = signer.Certificate)
+                using (SHA256 sha256 = SHA256.Create())
+                {
+                    if (certificate == null || signer.DigestAlgorithm.Value != Sha256Oid
+                        || !string.Equals(
+                            BitConverter.ToString(sha256.ComputeHash(certificate.RawData)).Replace("-", ""),
+                            TrustedCertificateSha256,
+                            StringComparison.OrdinalIgnoreCase))
+                    {
+                        throw new InvalidDataException(
+                            "The portable catalog certificate is not trusted by GDPIUI-Updater.");
+                    }
+
+                    DateTime now = DateTime.UtcNow;
+                    if (now < certificate.NotBefore.ToUniversalTime()
+                        || now > certificate.NotAfter.ToUniversalTime())
+                    {
+                        throw new InvalidDataException(
+                            "The portable catalog certificate is outside its validity period.");
+                    }
+
+                    // Verify the actual CMS signature with the pinned certificate.
+                    // A certificate extracted from a catalog is not proof of signing.
+                    cms.CheckSignature(true);
+                }
+            }
+        }
+
+        private static void VerifyFileHashes(
+            string directory,
+            int memberCount,
+            CancellationToken cancellationToken)
+        {
+            // New-FileCatalog v2 stores full-file SHA-256 hashes with relative
+            // paths. Test-FileCatalog validates both complete sets, rather than
+            // Authenticode SIP hashes and the machine's certificate-chain trust.
+            const string script = @"$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+try {
+    Import-Module (Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Security\Microsoft.PowerShell.Security.psd1') -ErrorAction Stop
+    Set-Location -LiteralPath $env:CDPIUI_PACK
+    $result = Microsoft.PowerShell.Security\Test-FileCatalog -CatalogFilePath 'catalog.cat' -Path '.' -FilesToSkip 'catalog.cat' -Detailed
+    $expected = [int]$env:CDPIUI_EXPECTED_COUNT
+    if ($result.Status.ToString() -ne 'Valid' -or
+        $result.HashAlgorithm -ne 'SHA256' -or
+        $result.CatalogItems.Count -ne $expected -or
+        $result.PathItems.Count -ne $expected) {
+        throw ('Catalog validation failed. Status=' + $result.Status + '; catalog files=' + $result.CatalogItems.Count + '; package files=' + $result.PathItems.Count + '; expected=' + $expected)
+    }
+    [Console]::WriteLine('Valid')
+    exit 0
+} catch {
+    [Console]::Error.WriteLine($_.Exception.Message)
+    exit 1
+}";
+
+            string powershell = Path.Combine(
+                Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
+            ProcessStartInfo startInfo = new ProcessStartInfo
+            {
+                FileName = powershell,
+                Arguments = "-NoLogo -NoProfile -NonInteractive -EncodedCommand "
+                    + Convert.ToBase64String(Encoding.Unicode.GetBytes(script)),
+                WorkingDirectory = Environment.SystemDirectory,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            };
+            startInfo.EnvironmentVariables["CDPIUI_PACK"] = directory;
+            startInfo.EnvironmentVariables["CDPIUI_EXPECTED_COUNT"] =
+                memberCount.ToString(CultureInfo.InvariantCulture);
+            startInfo.EnvironmentVariables["PSModulePath"] = Path.Combine(
+                Environment.SystemDirectory, @"WindowsPowerShell\v1.0\Modules");
+
+            using (Process process = new Process { StartInfo = startInfo })
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!process.Start())
+                {
+                    throw new InvalidOperationException("The catalog verifier could not be started.");
+                }
+
+                Task<string> output = process.StandardOutput.ReadToEndAsync();
+                Task<string> error = process.StandardError.ReadToEndAsync();
+                Stopwatch elapsed = Stopwatch.StartNew();
+                try
+                {
+                    while (!process.WaitForExit(200))
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        if (elapsed.Elapsed > TimeSpan.FromMinutes(5))
+                        {
+                            throw new TimeoutException("The portable catalog verification timed out.");
+                        }
+                    }
+
+                    cancellationToken.ThrowIfCancellationRequested();
+                    string stdout = output.GetAwaiter().GetResult().Trim();
+                    string stderr = error.GetAwaiter().GetResult().Trim();
+                    if (process.ExitCode != 0 || stdout != "Valid" || stderr.Length != 0)
+                    {
+                        throw new InvalidDataException(
+                            "The portable catalog file verification failed. Exit code: "
+                            + process.ExitCode + ". " + stderr);
                     }
                 }
                 finally
                 {
-                    if (catalogInfoPointer != IntPtr.Zero)
+                    if (!process.HasExited)
                     {
-                        Marshal.FreeCoTaskMem(catalogInfoPointer);
-                    }
-                    if (hashHandle.IsAllocated)
-                    {
-                        hashHandle.Free();
-                    }
-                    if (memberPathPointer != IntPtr.Zero)
-                    {
-                        Marshal.FreeCoTaskMem(memberPathPointer);
-                    }
-                    if (memberTagPointer != IntPtr.Zero)
-                    {
-                        Marshal.FreeCoTaskMem(memberTagPointer);
-                    }
-                    if (catalogPathPointer != IntPtr.Zero)
-                    {
-                        Marshal.FreeCoTaskMem(catalogPathPointer);
+                        process.Kill();
+                        process.WaitForExit();
                     }
                 }
             }
         }
-
-        private static Exception CreateNativeFailure(string message)
-        {
-            return new InvalidOperationException(
-                message + " Windows error: " + Marshal.GetLastWin32Error() + ".");
-        }
-
-        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-        private struct WINTRUST_CATALOG_INFO
-        {
-            public uint StructSize;
-            public uint CatalogVersion;
-            public IntPtr CatalogFilePath;
-            public IntPtr MemberTag;
-            public IntPtr MemberFilePath;
-            public IntPtr MemberFileHandle;
-            public IntPtr CalculatedFileHash;
-            public uint CalculatedFileHashSize;
-            public IntPtr CatalogContext;
-            public IntPtr CatalogAdmin;
-        }
-
-        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-        private struct WINTRUST_DATA
-        {
-            public uint StructSize;
-            public IntPtr PolicyCallbackData;
-            public IntPtr SipClientData;
-            public uint UiChoice;
-            public uint RevocationChecks;
-            public uint UnionChoice;
-            public IntPtr CatalogInfo;
-            public uint StateAction;
-            public IntPtr StateData;
-            public IntPtr UrlReference;
-            public uint ProviderFlags;
-            public uint UiContext;
-        }
-
-        [DllImport("wintrust.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        private static extern bool CryptCATAdminAcquireContext2(
-            out IntPtr catalogAdmin,
-            IntPtr subsystem,
-            string hashAlgorithm,
-            IntPtr strongHashPolicy,
-            uint flags);
-
-        [DllImport("wintrust.dll", SetLastError = true)]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        private static extern bool CryptCATAdminCalcHashFromFileHandle2(
-            IntPtr catalogAdmin,
-            IntPtr fileHandle,
-            ref uint hashLength,
-            byte[] hash,
-            uint flags);
-
-        [DllImport("wintrust.dll", SetLastError = true)]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        private static extern bool CryptCATAdminReleaseContext(
-            IntPtr catalogAdmin,
-            uint flags);
-
-        [DllImport("wintrust.dll", ExactSpelling = true, SetLastError = true)]
-        private static extern int WinVerifyTrust(
-            IntPtr windowHandle,
-            ref Guid actionId,
-            ref WINTRUST_DATA trustData);
     }
 }
